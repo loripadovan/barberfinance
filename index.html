@@ -956,6 +956,11 @@ code{background:var(--bg2);border:1px solid var(--border);padding:1px 6px;border
       <div class="content">
         <div class="stat-grid" id="dre-stats"></div>
         <div class="card" id="dre-body"></div>
+        <div class="card" id="dre-coment-card">
+          <div class="card-title" style="display:flex;justify-content:space-between;align-items:center"><span><i class="ti ti-message-2"></i> Comentários para o PDF</span><span id="dre-coment-n" style="font-size:11px;color:var(--text3);font-weight:400">0/3000</span></div>
+          <textarea id="dre-coment" rows="5" maxlength="3000" oninput="dreComentSalvar()" placeholder="Escreva aqui sua análise do período (pontos de atenção, explicações, próximos passos)..." style="width:100%;box-sizing:border-box;resize:vertical;padding:8px 10px;border:1px solid var(--border);border-radius:var(--radius-sm);background:var(--bg2);color:var(--text);font:inherit;font-size:13px;line-height:1.5"></textarea>
+          <div style="font-size:11px;color:var(--text3);margin-top:6px">Salvo automaticamente neste navegador, separado por unidade e período. Se preenchido, sai no PDF logo abaixo do DRE (ou numa 2ª página, se for longo). Visualizar mostra como ficará.</div>
+        </div>
       </div>
     </div>
 
@@ -1686,6 +1691,7 @@ code{background:var(--bg2);border:1px solid var(--border);padding:1px 6px;border
 /* ===== RELATÓRIO DE DESEMPENHO — D'LA COSTA BARBER SHOP ===== */
 :root{--rc:Arial,'Calibri',sans-serif;--rp:#1A1008;--rm:#2C1A0E;--rmm:#4A2C14;--rcr:#F5F0E8;--rcd:#E8DFC8;--rcdd:#D4CDB8;--rg:#1D9E75;--rr:#A32D2D}
 .relu-page{width:794px;min-height:1123px;background:#FFFFFF;position:relative;box-sizing:border-box;display:flex;flex-direction:column;font-family:var(--rc)}
+.relu-page+.relu-page{margin-top:16px}
 .relu-header{background:var(--rp);padding:0 40px;height:72px;display:flex;align-items:center;justify-content:space-between;border-bottom:4px solid var(--rm)}
 .relu-header-logo{height:48px;width:auto;filter:brightness(0) invert(1)}
 .relu-header-right{text-align:right;color:#9A8A7A;font-size:10px;line-height:1.7;font-family:var(--rc);letter-spacing:.3px}
@@ -2878,6 +2884,7 @@ function getDrePeriodoLabel() {
 }
 
 function renderDRE() {
+  dreComentCarregar();
   // Excluir transferências do DRE
   const isTransf = l => l.transferencia_id ||
     (l.cat_nome && l.cat_nome.toLowerCase().includes('transfer'));
@@ -3000,61 +3007,108 @@ function renderDRE() {
 // ============================================================
 //  DRE — EXPORTAÇÃO PDF
 // ============================================================
+// ---- Comentários do DRE (salvos por unidade + período, neste navegador) ----
+function dreComentKey() {
+  const modo = document.getElementById('dre-modo')?.value || 'mes';
+  const u = document.getElementById('dre-u')?.value || 'rede';
+  const per = modo === 'mes' ? (document.getElementById('dre-m')?.value || (typeof getMeses === 'function' ? getMeses()[0] : ''))
+    : (document.getElementById('dre-de')?.value || '') + '_' + (document.getElementById('dre-ate')?.value || '');
+  return 'bf_dre_coment:' + u + ':' + modo + ':' + per;
+}
+function dreComentCarregar() {
+  const ta = document.getElementById('dre-coment'); if (!ta) return;
+  const k = dreComentKey(); if (window._dreComentKey === k) return;
+  window._dreComentKey = k;
+  let v = ''; try { v = localStorage.getItem(k) || ''; } catch(e) {}
+  ta.value = v; dreComentContar();
+}
+function dreComentContar() {
+  const ta = document.getElementById('dre-coment'), c = document.getElementById('dre-coment-n');
+  if (ta && c) c.textContent = ta.value.length + '/3000';
+}
+function dreComentSalvar() {
+  const ta = document.getElementById('dre-coment'); if (!ta) return;
+  try { if (ta.value.trim()) localStorage.setItem(window._dreComentKey || dreComentKey(), ta.value); else localStorage.removeItem(window._dreComentKey || dreComentKey()); } catch(e) {}
+  dreComentContar();
+}
+
 function montarDREHTML() {
-  const list = getDreLancamentos();
+  const isTransf = l => l.transferencia_id || (l.cat_nome && l.cat_nome.toLowerCase().includes('transfer'));
+  const list = getDreLancamentos().filter(l => !isTransf(l));
   const d    = calcDRE(list);
   const { periodo, unidade } = getDrePeriodoLabel();
-  const pct  = v => d.receita ? fPct(v/d.receita) : '—';
+  const pctB = v => d.fat_bruto ? fPct(v/d.fat_bruto) : '—';
+  const pctR = v => d.receita   ? fPct(v/d.receita)   : '—';
   const dataGer = new Date().toLocaleDateString('pt-BR', {day:'2-digit',month:'long',year:'numeric'});
-
-  const dreRows = (grupo) => CACHE.categorias.filter(c=>c.grupo===grupo).map(c => {
-    const v = list.filter(l=>l.cat_id===c.id).reduce((s,l)=>s+parseFloat(l.valor||0),0);
-    if (!v) return '';
-    return `<div class="relu-dre-row indent"><span>${c.nome}</span><span class="relu-dre-num">${fBRL(v)} <span style="font-size:9px;color:#9A8A7A">${pct(v)}</span></span></div>`;
-  }).join('');
-
   const cor = v => v >= 0 ? '#1D9E75' : '#B5453F';
+  const esc = t => String(t == null ? '' : t).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');
 
-  return `<div class="relu-page">
-    <div class="relu-header">
+  // categorias com movimento (zeradas ficam de fora do PDF)
+  const rows = (grupo, tipo) => {
+    const m = new Map();
+    list.filter(l => l.grupo === grupo && l.tipo === tipo).forEach(l => {
+      const nome = l.cat_nome || (l.cat_id ? (CACHE.categorias.find(c => c.id === l.cat_id)?.nome || '?') : 'Sem categoria');
+      m.set(nome, (m.get(nome) || 0) + parseFloat(l.valor || 0));
+    });
+    return [...m.entries()].filter(([, v]) => v).sort((x, y) => y[1] - x[1])
+      .map(([n, v]) => `<div class="relu-dre-row indent"><span>${esc(n)}</span><span class="relu-dre-num">${fBRL(v)} <span style="font-size:9px;color:#9A8A7A">${pctB(v)}</span></span></div>`).join('');
+  };
+  const tot = (rot, val, pct, c, big) => `<div class="relu-dre-row total${big ? ' big' : ''}"><span>${rot}</span><span style="color:${c}" class="relu-dre-num">${fBRL(val)}${pct ? ` <span style="font-size:10px">${pct}</span>` : ''}</span></div>`;
+  const sec = (t, first) => `<div class="relu-section" style="margin-top:${first ? 0 : 10}px">${t}</div>`;
+
+  const cabec = `<div class="relu-header">
       <img src="${LOGO_B64}" class="relu-header-logo" alt="D'La Costa">
-      <div class="relu-header-right">DRE GERENCIAL<br>${periodo.toUpperCase()}<br>${dataGer}</div>
-    </div>
-    <div class="relu-divider"></div>
-    <div class="relu-body">
-      <div class="relu-unit-title">${unidade}</div>
-      <div class="relu-unit-sub">Demonstrativo de Resultado — Regime Caixa · Período: ${periodo}</div>
+      <div class="relu-header-right">DRE GERENCIAL<br>${esc(periodo).toUpperCase()}<br>${dataGer}</div>
+    </div><div class="relu-divider"></div>`;
+  const rodape = `<div class="relu-footer"><img src="${LOGO_B64}" class="relu-footer-logo" alt="logo">
+      <span>D'LA COSTA BARBER SHOP · ${esc(unidade).toUpperCase()}</span><span>${esc(periodo)}</span></div>`;
 
-      <div class="relu-kpi-grid" style="grid-template-columns:repeat(4,1fr);gap:8px;margin-bottom:18px">
-        <div class="relu-kpi"><div class="relu-kpi-label">Receita Bruta</div><div class="relu-kpi-val" style="color:#22C78E">${fBRL(d.receita)}</div></div>
-        <div class="relu-kpi"><div class="relu-kpi-label">Margem Bruta</div><div class="relu-kpi-val" style="color:${cor(d.mg)}">${fBRL(d.mg)}</div></div>
-        <div class="relu-kpi"><div class="relu-kpi-label">Resultado Op.</div><div class="relu-kpi-val" style="color:${cor(d.res_op)}">${fBRL(d.res_op)}</div></div>
+  const rfE = rows('resultado_financeiro', 'E'), rfS = rows('resultado_financeiro', 'S');
+  const ta = document.getElementById('dre-coment');
+  const coment = (ta ? ta.value : '').trim();
+  const blocoComent = () => `<div class="relu-section" style="margin-top:14px">Comentários do gestor</div>
+      <div style="font-size:11.5px;line-height:1.6;color:#3A2E22;white-space:pre-wrap;word-break:break-word;font-family:var(--rc)">${esc(coment)}</div>`;
+  const montaPag1 = (comNota) => `<div class="relu-page">${cabec}
+    <div class="relu-body" style="padding:14px 40px">
+      <div class="relu-unit-title" style="font-size:19px">${esc(unidade)}</div>
+      <div class="relu-unit-sub" style="margin-bottom:10px">Demonstrativo de Resultado — Regime Caixa · Período: ${esc(periodo)}</div>
+      <div class="relu-kpi-grid" style="gap:8px;margin-bottom:10px">
+        <div class="relu-kpi"><div class="relu-kpi-label">Faturamento Bruto</div><div class="relu-kpi-val" style="color:#22C78E">${fBRL(d.fat_bruto)}</div></div>
+        <div class="relu-kpi"><div class="relu-kpi-label">Margem Bruta</div><div class="relu-kpi-val" style="color:${cor(d.mg_bruta)}">${fBRL(d.mg_bruta)}</div></div>
+        <div class="relu-kpi"><div class="relu-kpi-label">EBITDA</div><div class="relu-kpi-val" style="color:${cor(d.ebitda)}">${fBRL(d.ebitda)}</div></div>
         <div class="relu-kpi"><div class="relu-kpi-label">Resultado Líquido</div><div class="relu-kpi-val" style="color:${cor(d.res_liq)}">${fBRL(d.res_liq)}</div></div>
       </div>
+      ${sec('Faturamento Bruto', true)}${rows('receita', 'E')}${tot('Faturamento Bruto', d.fat_bruto, '', '#1D9E75', true)}
+      ${sec('Deduções do Faturamento')}${rows('deducao', 'S')}${tot('Total Deduções', d.deducao, pctB(d.deducao), '#B5453F')}
+      ${tot('= Receita Líquida', d.receita, '100%', cor(d.receita), true)}
+      ${sec('CSP — Custo do Serviço Prestado')}${rows('csp', 'S')}${tot('Total CSP', d.csp, pctR(d.csp), '#B5453F')}
+      ${sec('CMV — Custo da Mercadoria Vendida')}${rows('cmv', 'S')}${tot('Total CMV', d.cmv, pctR(d.cmv), '#B5453F')}
+      ${tot('= Margem Bruta', d.mg_bruta, pctR(d.mg_bruta), cor(d.mg_bruta), true)}
+      ${sec('Despesas Operacionais')}${rows('despesa_operacional', 'S')}${tot('Total Despesas Operacionais', d.cf, pctR(d.cf), '#B5453F')}
+      ${tot('= EBITDA', d.ebitda, pctR(d.ebitda), cor(d.ebitda), true)}
+      ${(rfE || rfS) ? sec('Resultado Financeiro') + rfE + rfS + tot('Saldo Financeiro', d.rec_fin - d.desp_fin, '', cor(d.rec_fin - d.desp_fin)) : ''}
+      ${tot('= Resultado Líquido', d.res_liq, pctR(d.res_liq), cor(d.res_liq), true)}
+      ${comNota ? blocoComent() : ''}
+    </div>${rodape}</div>`;
 
-      <div class="relu-section">Receitas</div>
-      ${dreRows('receita')}
-      <div class="relu-dre-row total big"><span>Receita Bruta</span><span style="color:#1D9E75" class="relu-dre-num">${fBRL(d.receita)}</span></div>
-
-      <div class="relu-section" style="margin-top:14px">Custos Variáveis</div>
-      ${dreRows('custo_variavel')}
-      <div class="relu-dre-row total"><span>Total Custos Variáveis</span><span style="color:#B5453F" class="relu-dre-num">${fBRL(d.cv)} <span style="font-size:10px">${pct(d.cv)}</span></span></div>
-      <div class="relu-dre-row total big"><span>Margem Bruta</span><span style="color:${cor(d.mg)}" class="relu-dre-num">${fBRL(d.mg)} <span style="font-size:11px">${pct(d.mg)}</span></span></div>
-
-      <div class="relu-section" style="margin-top:14px">Custos Fixos</div>
-      ${dreRows('custo_fixo')}
-      <div class="relu-dre-row total"><span>Total Custos Fixos</span><span style="color:#B5453F" class="relu-dre-num">${fBRL(d.cf)} <span style="font-size:10px">${pct(d.cf)}</span></span></div>
-      <div class="relu-dre-row total big"><span>Resultado Operacional</span><span style="color:${cor(d.res_op)}" class="relu-dre-num">${fBRL(d.res_op)} <span style="font-size:11px">${pct(d.res_op)}</span></span></div>
-
-      ${dreRows('nao_operacional') ? `<div class="relu-section" style="margin-top:14px">Não Operacionais</div>${dreRows('nao_operacional')}` : ''}
-      <div class="relu-dre-row total big" style="font-size:15px;margin-top:8px"><span>Resultado Líquido</span><span style="color:${cor(d.res_liq)}" class="relu-dre-num">${fBRL(d.res_liq)} <span style="font-size:12px">${pct(d.res_liq)}</span></span></div>
-    </div>
-    <div class="relu-footer">
-      <img src="${LOGO_B64}" class="relu-footer-logo" alt="logo">
-      <span>D'LA COSTA BARBER SHOP · ${unidade.toUpperCase()}</span>
-      <span>${periodo}</span>
-    </div>
-  </div>`;
+  // comentário vai na página 1 se couber; senão, numa 2ª página
+  let comNota = !!coment;
+  if (comNota) {
+    const cv = document.getElementById('rel-u-canvas'), bak = cv.innerHTML;
+    cv.innerHTML = montaPag1(true);
+    const alt = cv.querySelector('.relu-page').offsetHeight;
+    cv.innerHTML = bak;
+    if (alt > 1123) comNota = false;
+  }
+  const pag1 = montaPag1(comNota);
+  const pag2 = (!coment || comNota) ? '' : `<div class="relu-page">${cabec}
+    <div class="relu-body">
+      <div class="relu-unit-title">${esc(unidade)}</div>
+      <div class="relu-unit-sub">Comentários e análise · Período: ${esc(periodo)}</div>
+      <div class="relu-section" style="margin-top:6px">Comentários do gestor</div>
+      <div style="font-size:12.5px;line-height:1.7;color:#3A2E22;white-space:pre-wrap;word-break:break-word;font-family:var(--rc)">${esc(coment)}</div>
+    </div>${rodape}</div>`;
+  return pag1 + pag2;
 }
 
 async function visualizarDREPDF() {
@@ -3085,7 +3139,8 @@ async function exportarDREPDF() {
     for (let i=0; i<pages.length; i++) {
       const canvas = await html2canvas(pages[i], { scale:2, useCORS:true, backgroundColor:'#FAF7F0' });
       if (i>0) pdf.addPage([794,1123],'portrait');
-      pdf.addImage(canvas.toDataURL('image/jpeg',0.92),'JPEG',0,0,794,1123);
+      const rt = canvas.height / canvas.width; let w = 794, h = 794 * rt; if (h > 1123) { h = 1123; w = 1123 / rt; }
+      pdf.addImage(canvas.toDataURL('image/jpeg',0.92),'JPEG',(794 - w) / 2,0,w,h);
     }
     const { periodo, unidade } = getDrePeriodoLabel();
     pdf.save(`DRE_${unidade.replace(/\s+/g,'_')}_${periodo.replace(/[\s\/]/g,'_')}.pdf`);
